@@ -4,8 +4,8 @@ import csv
 import os.path
 import sys
 from configparser import ConfigParser
-
 from datetime import datetime
+
 import psycopg2
 import psycopg2.extras
 from osgeo import gdal, ogr
@@ -264,7 +264,7 @@ def extract_radar_products(
                 from sp_get_site_tiles({} :: smallint, 1 :: smallint) as site_tiles
                 inner join shape_tiles_s2 on shape_tiles_s2.tile_id = site_tiles.tile_id
                 inner join product on ST_Intersects(product.geog, shape_tiles_s2.geog)
-                where product.satellite_id = 3
+                where product.product_type_id in (10, 11) -- s1_l2a_amp, s1_l2a_cohe
                   and product.site_id = {}
                   {}
                   {}
