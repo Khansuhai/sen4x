@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import math
 import os
 import re
 import sys
@@ -17,7 +18,12 @@ from urllib.parse import urljoin
 import psycopg2
 import psycopg2.extras
 import requests
+from osgeo import gdal
 from psycopg2.sql import SQL
+
+gdal.UseExceptions()
+
+RASTER_EXTENSION = "https://stac-extensions.github.io/raster/v2.0.0/schema.json"
 
 
 class ProductType(Enum):
@@ -174,6 +180,63 @@ def make_asset(path: Path, roles: list[str], title: str) -> dict:
     }
 
 
+def read_raster_bands(path: str | Path, name: str, title: str) -> list[dict]:
+    dataset = gdal.OpenEx(str(path), gdal.OF_RASTER | gdal.OF_READONLY)
+    try:
+        shared = {}
+        sampling = dataset.GetMetadataItem("AREA_OR_POINT")
+        if sampling in ("Area", "Point"):
+            shared["raster:sampling"] = sampling.lower()
+
+        transform = dataset.GetGeoTransform()
+        srs = dataset.GetSpatialRef()
+        if srs.IsProjected():
+            shared["raster:spatial_resolution"] = transform[1]
+        elif srs.IsGeographic():
+            lat = transform[3] + transform[5] * dataset.RasterYSize / 2
+            m_per_deg = math.radians(srs.GetSemiMajor())
+            res_x = transform[1] * m_per_deg * math.cos(math.radians(lat))
+            res_y = abs(transform[5]) * m_per_deg
+            shared["raster:spatial_resolution"] = (res_x + res_y) / 2
+
+        bands = []
+        for index in range(1, dataset.RasterCount + 1):
+            band = dataset.GetRasterBand(index)
+            data_type = gdal.GetDataTypeName(band.DataType).lower()
+            if data_type == "byte":
+                data_type = (
+                    "int8"
+                    if band.GetMetadata("IMAGE_STRUCTURE").get("PIXELTYPE")
+                    == "SIGNEDBYTE"
+                    else "uint8"
+                )
+            elif data_type == "unknown":
+                data_type = "other"
+            metadata = {
+                **shared,
+                "name": name if dataset.RasterCount == 1 else f"{name}_{index}",
+                "description": band.GetDescription() or title,
+                "data_type": data_type,
+            }
+            nodata = band.GetNoDataValue()
+            if nodata is not None:
+                metadata["nodata"] = nodata if math.isfinite(nodata) else str(nodata)
+            if unit := band.GetUnitType():
+                metadata["unit"] = unit
+            for field, value in (
+                ("raster:scale", band.GetScale()),
+                ("raster:offset", band.GetOffset()),
+            ):
+                if value is not None and math.isfinite(value):
+                    metadata[field] = value
+            if bits := band.GetMetadataItem("NBITS", "IMAGE_STRUCTURE"):
+                metadata["raster:bits_per_sample"] = int(bits)
+            bands.append(metadata)
+        return bands
+    finally:
+        dataset = None
+
+
 def read_l2a(root: Path) -> dict:
     entries = list(root.glob("*"))
     metadata = next((e for e in entries if e.name == "MTD_MSIL2A.xml"), None)
@@ -210,22 +273,14 @@ def read_from_defs(root: Path, defs: tuple) -> dict:
     return assets
 
 
-def read_s1_l2a(path: Path, title: str) -> dict:
+def read_s1_l2a(path: Path, key: str, title: str) -> dict:
     assets = {}
     m = path.with_suffix(".mtd")
     if m.is_file():
         assets["metadata"] = make_asset(m, roles=["metadata"], title="Product manifest")
     if path.is_file():
-        assets["data"] = make_asset(path, roles=["data"], title=title)
+        assets[key] = make_asset(path, roles=["data"], title=title)
     return assets
-
-
-def read_s1_l2a_amp(root: Path) -> dict:
-    return read_s1_l2a(root, "Amplitude raster")
-
-
-def read_s1_l2a_cohe(root: Path) -> dict:
-    return read_s1_l2a(root, "Coherence raster")
 
 
 def read_l3b(root: Path) -> dict:
@@ -319,6 +374,8 @@ def read_s4c_heterogeneity(root: Path) -> dict:
 
 
 def read_s4c_mdb(root: Path) -> dict:
+    if root.is_file():
+        return {"data": make_asset(root, roles=["data"], title="Marker database table")}
     assets = {}
     if m := next(root.glob("*MTD*.xml"), None):
         assets["metadata"] = make_asset(m, roles=["metadata"], title="Product manifest")
@@ -330,8 +387,12 @@ def read_s4c_mdb(root: Path) -> dict:
 READERS = {
     ProductType.L2A: read_l2a,
     ProductType.L2A_MSK: partial(read_from_defs, defs=L2A_MSK_ASSET_DEFS),
-    ProductType.S1_L2A_AMP: read_s1_l2a_amp,
-    ProductType.S1_L2A_COHE: read_s1_l2a_cohe,
+    ProductType.S1_L2A_AMP: partial(
+        read_s1_l2a, key="amplitude", title="Amplitude raster"
+    ),
+    ProductType.S1_L2A_COHE: partial(
+        read_s1_l2a, key="coherence", title="Coherence raster"
+    ),
     ProductType.S4C_L4A: partial(read_from_defs, defs=L4A_ASSET_DEFS),
     ProductType.S4C_L4B: read_s4c_l4b,
     ProductType.S4C_L4C: partial(read_from_defs, defs=L4C_ASSET_DEFS),
@@ -375,13 +436,14 @@ def build_item(row):
         "id": row["name"],
         "collection": product_type.name,
         "geometry": row["geom"],
-        "bbox": row["geom"].get("bbox") if row["geom"] else None,
         "properties": {
             "datetime": row["created_timestamp"].isoformat(),
         },
         "assets": {},
         "links": [],
     }
+    if row["geom"] and (bbox := row["geom"].get("bbox")):
+        item["bbox"] = bbox
 
     assets = {}
     full_path = Path(row["full_path"])
@@ -394,6 +456,19 @@ def build_item(row):
         and (thumb := full_path / ql).is_file()
     ):
         assets["thumbnail"] = make_asset(thumb, roles=["thumbnail"], title="Thumbnail")
+
+    for key, asset in assets.items():
+        if "data" not in asset["roles"] or asset["type"] != "image/tiff":
+            continue
+        asset["bands"] = read_raster_bands(asset["href"], key, asset["title"])
+
+    if any(
+        field.startswith("raster:")
+        for asset in assets.values()
+        for band in asset.get("bands", [])
+        for field in band
+    ):
+        item["stac_extensions"].append(RASTER_EXTENSION)
 
     item["assets"] = assets
 
